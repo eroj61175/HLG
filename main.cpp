@@ -1,4 +1,4 @@
-// HLG Handling Adjuster beta 1 - GTA SA 2.10 arm64 (AML + SAUtils)
+// HLG Handling Adjuster Beta 2.1 - GTA SA 2.10 arm64 (AML, in-game menu)
 #include <cfloat>
 #include <cmath>
 #include <mod/amlmod.h>
@@ -8,22 +8,31 @@
 #include <aml-psdk/game_sa/engine/ModelInfo.h>
 #include <aml-psdk/game_sa/engine/VehicleModelInfo.h>
 #include <aml-psdk/game_sa/other/HandlingData.h>
-#include <isautils.h>
+#include <aml-psdk/game_sa/entity/Bike.h>
+#include <aml-psdk/game_sa/engine/Sprite2d.h>
+#include <aml-psdk/game_sa/engine/Font.h>
+#include <aml-psdk/game_sa/engine/Hud.h>
+#include <aml-psdk/game_sa/engine/OS.h>
+#include <aml-psdk/game_sa/engine/RsGlobal.h>
 #include <sys/stat.h>
 #include <cstdio>
 #include <string>
 #include <map>
 
-MYMOD(net.hlg.handling, HLG Handling Adjuster, 0.1, HLG)
+MYMOD(net.hlg.handling, HLG Beta, 2.1, HLG)
 
 // mode: 0 game default, 1 no smoke, 2 single, 3 double. x/y/z are offsets in cm.
 struct Edit { int mode = 0, x = 0, y = 0, z = 0; };
 static std::map<int, Edit> edits;   // only edited cars are stored
 static std::string filePath;
-static ISAUtils* sautils = nullptr;
-static int curModel = -1;
-static int idMode, idX, idY, idZ;
+static int curModel = -1, smokeCalls = 0;
+static const int DUMMY_EXH2 = 11;   // NRG-500 second pipe
 static const char* modeNames[] = { "Default", "No smoke", "Single", "Double" };
+static float SW = 1, SH = 1, U = 1;            // screen size, menu unit
+static float iconX = 0.05f, iconY = 0.4f;      // fractions of the screen
+static bool menuOpen = false;
+static int dragTrack = -1; static float downX, downY; static bool moved;
+static std::string uiPath;
 
 static void Load()
 {
@@ -44,48 +53,182 @@ static void Save()
     rename(tmp.c_str(), filePath.c_str());
 }
 
-// Point the menu at the car the player is in
-static void ShowCar(int model)
+static Edit Get(int model) { auto it = edits.find(model); return it == edits.end() ? Edit() : it->second; }
+static void Put(int model, const Edit& e)
 {
-    curModel = model;
-    Edit e;
-    auto it = edits.find(model);
-    if(it != edits.end()) e = it->second;
-    *sautils->GetSettingValuePointer(idMode) = e.mode;
-    *sautils->GetSettingValuePointer(idX) = e.x + 100;
-    *sautils->GetSettingValuePointer(idY) = e.y + 100;
-    *sautils->GetSettingValuePointer(idZ) = e.z + 100;
-}
-
-static void OnChange(int, int value, void* data)
-{
-    if(curModel < 0) return;
-    Edit e;
-    auto it = edits.find(curModel);
-    if(it != edits.end()) e = it->second;
-    switch((int)(intptr_t)data)
-    {
-        case 0: e.mode = value; break;
-        case 1: e.x = value - 100; break;
-        case 2: e.y = value - 100; break;
-        case 3: e.z = value - 100; break;
-    }
-    if(!e.mode && !e.x && !e.y && !e.z) edits.erase(curModel);
-    else edits[curModel] = e;
+    if(!e.mode && !e.x && !e.y && !e.z) edits.erase(model);
+    else edits[model] = e;
     Save();
 }
 
-static const char* DrawCm(int value, void*)
+// ---------- drawing ----------
+static void Box(float x, float y, float w, float h, CRGBA c)
 {
-    static char buf[16];
-    snprintf(buf, sizeof(buf), "%+d cm", value - 100);
-    return buf;
+    CRect r; r.left = x; r.right = x + w; r.top = y; r.bottom = y + h;
+    CSprite2d::DrawRect(r, c);
+}
+static void Text(float x, float y, const char* s, CRGBA c = CRGBA(255, 255, 255, 255))
+{
+    CFont::SetBackground(0, 0); CFont::SetProportional(1); CFont::SetFontStyle(1);
+    CFont::SetOrientation(1); CFont::SetWrapx(SW); CFont::SetEdge(1);
+    CFont::SetScale(SH / 900.0f, SH / 450.0f); CFont::SetColor(c);
+    CFont::PrintString(x, y, s);
+}
+// Menu layout, shared by drawing and touch. Sizes are in U (1/100 of screen height).
+static float MX() { return SW - 62 * U; }
+static float MY() { return 8 * U; }
+static float RowY(int row) { return MY() + (9 + row * 10) * U; }
+
+// ---------- 3D gizmo ----------
+static void Line3D(const CVector& a, const CVector& b, CRGBA c)
+{
+    CVector p, q;
+    if(!CalcScreenCoors(a, &p) || !CalcScreenCoors(b, &q)) return;
+    float dx = q.x - p.x, dy = q.y - p.y, len = sqrtf(dx * dx + dy * dy);
+    if(len > SW) return;
+    float s = SH / 260.0f;
+    int n = (int)(len / (s * 0.8f)) + 1;
+    for(int i = 0; i <= n; ++i)
+        Box(p.x + dx * i / n - s / 2, p.y + dy * i / n - s / 2, s, s, c);
+}
+static CVector World(CMatrix& m, float x, float y, float z)
+{
+    CVector p = m.GetPosition(), r = m.GetRight(), f = m.GetForward(), u = m.GetUp(), o;
+    o.x = p.x + r.x * x + f.x * y + u.x * z;
+    o.y = p.y + r.y * x + f.y * y + u.y * z;
+    o.z = p.z + r.z * x + f.z * y + u.z * z;
+    return o;
+}
+// A wireframe pipe pointing out of the back of the vehicle
+static void Pipe(CMatrix& m, float x, float y, float z)
+{
+    CRGBA c(255, 220, 0, 255);
+    for(int i = 0; i < 8; ++i)
+    {
+        float a = i * 0.7854f, b = (i + 1) * 0.7854f, r = 0.07f;
+        CVector a0 = World(m, x + cosf(a) * r, y, z + sinf(a) * r), a1 = World(m, x + cosf(a) * r, y - 0.3f, z + sinf(a) * r);
+        Line3D(a0, World(m, x + cosf(b) * r, y, z + sinf(b) * r), c);
+        Line3D(a1, World(m, x + cosf(b) * r, y - 0.3f, z + sinf(b) * r), c);
+        if(i % 2 == 0) Line3D(a0, a1, c);
+    }
+}
+static void Gizmo(CVehicle* veh, const Edit& e, const CVector& d)
+{
+    CMatrix* m = veh->m_matrix;
+    if(veh->IsSubBike()) { CBike* bike = (CBike*)veh; bike->CalculateLeanMatrix(); m = &bike->m_mLeanMatrix; }
+    if(!m) return;
+    float x = d.x + e.x * 0.01f, y = d.y + e.y * 0.01f, z = d.z + e.z * 0.01f;
+    CVector o = World(*m, x, y, z);
+    Line3D(o, World(*m, x + 0.6f, y, z), CRGBA(255, 40, 40, 255));   // X red
+    Line3D(o, World(*m, x, y + 0.6f, z), CRGBA(40, 255, 40, 255));   // Y green
+    Line3D(o, World(*m, x, y, z + 0.6f), CRGBA(60, 120, 255, 255));  // Z blue
+    Pipe(*m, x, y, z);
+    bool dbl = e.mode == 3 || (e.mode == 0 && (*(unsigned int*)&veh->m_pHandlingData->m_nModelFlags & VEHICLE_HANDLING_MODEL_DOUBLE_EXHAUST));
+    if(dbl) Pipe(*m, -x, y, z);
+}
+
+DECL_HOOKv(DrawHud)
+{
+    DrawHud();
+    SW = (float)RsGlobal.maximumWidth; SH = (float)RsGlobal.maximumHeight; U = SH / 100.0f;
+    CVehicle* veh = FindPlayerVehicle(-1, false);
+    curModel = veh ? veh->m_nModelIndex : -1;
+    if(!veh) { menuOpen = false; return; }          // icon shows only in a vehicle
+
+    Box(iconX * SW, iconY * SH, 10 * U, 10 * U, CRGBA(20, 20, 20, 190));
+    Text(iconX * SW + 2 * U, iconY * SH + 3 * U, "HLG");
+    if(!menuOpen) return;
+
+    CVehicleModelInfo* mi = (CVehicleModelInfo*)CModelInfo::ms_modelInfoPtrs[curModel];
+    CVector d = mi->m_pVehicleStruct->m_avDummyPos[VEHICLE_EXHAUST_POSN];
+    Edit e = Get(curModel);
+    bool has = d.x != 0 || d.y != 0 || d.z != 0;
+    if(has) Gizmo(veh, e, d);
+
+    char buf[64];
+    Box(MX(), MY(), 60 * U, 60 * U, CRGBA(10, 10, 10, 200));
+    snprintf(buf, sizeof(buf), "HLG Beta 2.1  car %d  smoke %d", curModel, smokeCalls);
+    Text(MX() + 2 * U, MY() + 2 * U, buf);
+    Text(MX() + 54 * U, MY() + 2 * U, "X");
+    if(!has) { Text(MX() + 2 * U, RowY(0), "No exhaust on this vehicle"); return; }
+
+    for(int i = 0; i < 4; ++i)
+    {
+        float x = MX() + (2 + i * 14.5f) * U;
+        Box(x, RowY(0), 13.5f * U, 8 * U, e.mode == i ? CRGBA(0, 130, 60, 230) : CRGBA(60, 60, 60, 220));
+        Text(x + U, RowY(0) + 2 * U, modeNames[i]);
+    }
+    const char* names[] = { "X left/right", "Y back/front", "Z down/up" };
+    CRGBA cols[] = { CRGBA(255, 70, 70, 255), CRGBA(70, 255, 70, 255), CRGBA(90, 150, 255, 255) };
+    int vals[] = { e.x, e.y, e.z };
+    for(int i = 0; i < 3; ++i)
+    {
+        float y = RowY(i + 1);
+        snprintf(buf, sizeof(buf), "%s  %+d cm", names[i], vals[i]);
+        Text(MX() + 2 * U, y + 2 * U, buf, cols[i]);
+        Box(MX() + 38 * U, y, 9 * U, 8 * U, CRGBA(60, 60, 60, 220));
+        Box(MX() + 49 * U, y, 9 * U, 8 * U, CRGBA(60, 60, 60, 220));
+        Text(MX() + 41.5f * U, y + 2 * U, "-");
+        Text(MX() + 52.5f * U, y + 2 * U, "+");
+    }
+    Box(MX() + 2 * U, RowY(4), 56 * U, 8 * U, CRGBA(120, 40, 40, 220));
+    Text(MX() + 22 * U, RowY(4) + 2 * U, "Reset");
+}
+
+// ---------- touch ----------
+static void Tap(float px, float py)
+{
+    float x = (px - MX()) / U, y = (py - MY()) / U;
+    if(x > 50 && y < 8) { menuOpen = false; return; }
+    if(curModel < 0 || y < 9) return;
+    int row = (int)((y - 9) / 10);
+    Edit e = Get(curModel);
+    if(row == 0) { int i = (int)((x - 2) / 14.5f); if(i < 0 || i > 3) return; e.mode = i; }
+    else if(row <= 3)
+    {
+        int step = (x >= 38 && x < 47) ? -5 : (x >= 49 && x < 58) ? 5 : 0;
+        if(!step) return;
+        int& v = row == 1 ? e.x : row == 2 ? e.y : e.z;
+        v += step; if(v > 150) v = 150; if(v < -150) v = -150;
+    }
+    else if(row == 4) e = Edit();
+    else return;
+    Put(curModel, e);
+}
+static int menuTrack = -1;
+DECL_HOOKv(Touch, int action, int track, int x, int y)   // 1 up, 2 down, 3 move
+{
+    if(action == 2 && curModel >= 0)
+    {
+        if(x >= iconX * SW && x <= iconX * SW + 10 * U && y >= iconY * SH && y <= iconY * SH + 10 * U)
+        {
+            dragTrack = track; downX = x; downY = y; moved = false; return;
+        }
+        if(menuOpen && x >= MX() && x <= MX() + 60 * U && y >= MY() && y <= MY() + 60 * U)
+        {
+            menuTrack = track; Tap(x, y); return;
+        }
+    }
+    if(track == dragTrack)
+    {
+        if(fabsf(x - downX) > 2 * U || fabsf(y - downY) > 2 * U) moved = true;
+        if(moved) { iconX = fminf(fmaxf((x - 5 * U) / SW, 0), 0.92f); iconY = fminf(fmaxf((y - 5 * U) / SH, 0), 0.88f); }
+        if(action == 1)
+        {
+            dragTrack = -1;
+            if(!moved) menuOpen = !menuOpen;
+            else if(FILE* f = fopen(uiPath.c_str(), "w")) { fprintf(f, "%f %f", iconX, iconY); fclose(f); }
+        }
+        return;
+    }
+    if(track == menuTrack) { if(action == 1) menuTrack = -1; return; }
+    Touch(action, track, x, y);
 }
 
 DECL_HOOKv(AddExhaust, CVehicle* veh)
 {
     int model = veh->m_nModelIndex;
-    if(veh == FindPlayerVehicle(-1, false) && model != curModel) ShowCar(model);
+    if(veh == FindPlayerVehicle(-1, false)) ++smokeCalls;
 
     auto it = edits.find(model);
     if(it == edits.end()) { AddExhaust(veh); return; }
@@ -102,30 +245,35 @@ DECL_HOOKv(AddExhaust, CVehicle* veh)
     pos.x += e.x * 0.01f;
     pos.y += e.y * 0.01f;
     pos.z += e.z * 0.01f;
+    CVector& pos2 = mi->m_pVehicleStruct->m_avDummyPos[DUMMY_EXH2];
+    CVector oldPos2 = pos2;
+    pos2.x += e.x * 0.01f * (pos2.x * oldPos.x < 0 ? -1 : 1);
+    pos2.y += e.y * 0.01f;
+    pos2.z += e.z * 0.01f;
+    // FCR-900 and BF-400 parts force a second pipe; this cannot be overridden yet
     if(e.mode >= 2) flags &= ~(unsigned int)VEHICLE_HANDLING_MODEL_NO_EXHAUST;
     if(e.mode == 2) flags &= ~(unsigned int)VEHICLE_HANDLING_MODEL_DOUBLE_EXHAUST;
     if(e.mode == 3) flags |=  (unsigned int)VEHICLE_HANDLING_MODEL_DOUBLE_EXHAUST;
     AddExhaust(veh);
     pos = oldPos;
+    pos2 = oldPos2;
     flags = oldFlags;
 }
 
 ON_MOD_LOAD()
 {
     logger->SetTag("HLG");
-    sautils = (ISAUtils*)GetInterface("SAUtils");
     void* game = aml->GetLibHandle("libGTASA.so");
-    if(!sautils || !game) { logger->Error("SAUtils or libGTASA.so missing"); return; }
+    if(!game) { logger->Error("libGTASA.so missing"); return; }
 
     std::string dir = std::string(aml->GetAndroidDataPath()) + "/HLG";
     mkdir(dir.c_str(), 0770);
     filePath = dir + "/data.ini";
+    uiPath = dir + "/ui.ini";
     Load();
-
-    idMode = sautils->AddClickableItem(SetType_Mods, "HLG Exhaust", 0, 0, 3, modeNames, OnChange, (void*)0);
-    idX = sautils->AddSliderItem(SetType_Mods, "HLG Smoke left/right", 100, 0, 200, OnChange, DrawCm, (void*)1);
-    idY = sautils->AddSliderItem(SetType_Mods, "HLG Smoke back/front", 100, 0, 200, OnChange, DrawCm, (void*)2);
-    idZ = sautils->AddSliderItem(SetType_Mods, "HLG Smoke down/up", 100, 0, 200, OnChange, DrawCm, (void*)3);
+    if(FILE* f = fopen(uiPath.c_str(), "r")) { if(fscanf(f, "%f %f", &iconX, &iconY) != 2) { iconX = 0.05f; iconY = 0.4f; } fclose(f); }
 
     HOOK(AddExhaust, aml->GetSym(game, "_ZN8CVehicle19AddExhaustParticlesEv"));
+    HOOK(DrawHud, aml->GetSym(game, "_ZN4CHud13DrawAfterFadeEv"));
+    HOOK(Touch, aml->GetSym(game, "_Z14AND_TouchEventiiii"));
 }
