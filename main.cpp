@@ -1,4 +1,4 @@
-// HLG Handling Adjuster Beta 2.1 - GTA SA 2.10 arm64 (AML, in-game menu)
+// HLG Handling Adjuster Beta 2.1.1 - GTA SA 2.10 arm64 (AML, in-game menu)
 #include <cfloat>
 #include <cmath>
 #include <mod/amlmod.h>
@@ -19,7 +19,7 @@
 #include <string>
 #include <map>
 
-MYMOD(net.hlg.handling, HLG Beta, 2.1, HLG)
+MYMOD(net.hlg.handling, HLG Beta, 2.1.1, HLG)
 
 // mode: 0 game default, 1 no smoke, 2 single, 3 double. x/y/z are offsets in cm.
 struct Edit { int mode = 0, x = 0, y = 0, z = 0; };
@@ -32,7 +32,14 @@ static float SW = 1, SH = 1, U = 1;            // screen size, menu unit
 static float iconX = 0.05f, iconY = 0.4f;      // fractions of the screen
 static bool menuOpen = false;
 static int dragTrack = -1; static float downX, downY; static bool moved;
-static std::string uiPath;
+static std::string uiPath, logPath;
+
+// Crash trail: each step is written once; the last line is where it stopped
+static void Log(const char* step)
+{
+    if(FILE* f = fopen(logPath.c_str(), "a")) { fprintf(f, "%s\n", step); fclose(f); }
+}
+#define STEP(name) do { static bool done = false; if(!done) { done = true; Log(name); } } while(0)
 
 static void Load()
 {
@@ -129,25 +136,35 @@ static void Gizmo(CVehicle* veh, const Edit& e, const CVector& d)
 
 DECL_HOOKv(DrawHud)
 {
+    STEP("1 draw hook");
     DrawHud();
+    STEP("2 game hud drawn");
     SW = (float)RsGlobal.maximumWidth; SH = (float)RsGlobal.maximumHeight; U = SH / 100.0f;
+    STEP("3 screen size ok");
     CVehicle* veh = FindPlayerVehicle(-1, false);
+    STEP("4 vehicle check ok");
     curModel = veh ? veh->m_nModelIndex : -1;
     if(!veh) { menuOpen = false; return; }          // icon shows only in a vehicle
 
+    STEP("5 drawing icon box");
     Box(iconX * SW, iconY * SH, 10 * U, 10 * U, CRGBA(20, 20, 20, 190));
+    STEP("6 drawing icon text");
     Text(iconX * SW + 2 * U, iconY * SH + 3 * U, "HLG");
+    STEP("7 icon ok");
     if(!menuOpen) return;
+    STEP("8 menu opening");
 
     CVehicleModelInfo* mi = (CVehicleModelInfo*)CModelInfo::ms_modelInfoPtrs[curModel];
     CVector d = mi->m_pVehicleStruct->m_avDummyPos[VEHICLE_EXHAUST_POSN];
     Edit e = Get(curModel);
     bool has = d.x != 0 || d.y != 0 || d.z != 0;
+    STEP("9 drawing 3D axes");
     if(has) Gizmo(veh, e, d);
+    STEP("10 axes ok");
 
     char buf[64];
     Box(MX(), MY(), 60 * U, 60 * U, CRGBA(10, 10, 10, 200));
-    snprintf(buf, sizeof(buf), "HLG Beta 2.1  car %d  smoke %d", curModel, smokeCalls);
+    snprintf(buf, sizeof(buf), "HLG Beta 2.1.1  car %d  smoke %d", curModel, smokeCalls);
     Text(MX() + 2 * U, MY() + 2 * U, buf);
     Text(MX() + 54 * U, MY() + 2 * U, "X");
     if(!has) { Text(MX() + 2 * U, RowY(0), "No exhaust on this vehicle"); return; }
@@ -198,6 +215,7 @@ static void Tap(float px, float py)
 static int menuTrack = -1;
 DECL_HOOKv(Touch, int action, int track, int x, int y)   // 1 up, 2 down, 3 move
 {
+    STEP("T touch hook");
     if(action == 2 && curModel >= 0)
     {
         if(x >= iconX * SW && x <= iconX * SW + 10 * U && y >= iconY * SH && y <= iconY * SH + 10 * U)
@@ -269,11 +287,25 @@ ON_MOD_LOAD()
     std::string dir = std::string(aml->GetAndroidDataPath()) + "/HLG";
     mkdir(dir.c_str(), 0770);
     filePath = dir + "/data.ini";
+    logPath = dir + "/crash.log";
+    remove(logPath.c_str());
+    Log("0 HLG 2.1.1 loaded");
     uiPath = dir + "/ui.ini";
     Load();
     if(FILE* f = fopen(uiPath.c_str(), "r")) { if(fscanf(f, "%f %f", &iconX, &iconY) != 2) { iconX = 0.05f; iconY = 0.4f; } fclose(f); }
 
     HOOK(AddExhaust, aml->GetSym(game, "_ZN8CVehicle19AddExhaustParticlesEv"));
+    // If the game lacks any function the menu needs, leave the menu off
+    const char* need[] = {
+        "_ZN4CHud13DrawAfterFadeEv", "_Z14AND_TouchEventiiii",
+        "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA", "_Z15CalcScreenCoorsRK7CVectorPS_",
+        "_ZN5CFont11PrintStringEffPt", "_Z14AsciiToGxtCharPKcPt",
+        "_Z17FindPlayerVehicleib", "_ZN5CBike19CalculateLeanMatrixEv" };
+    bool ok = true;
+    for(const char* n : need)
+        if(!aml->GetSym(game, n)) { Log("missing:"); Log(n); ok = false; }
+    if(!ok) return;
     HOOK(DrawHud, aml->GetSym(game, "_ZN4CHud13DrawAfterFadeEv"));
     HOOK(Touch, aml->GetSym(game, "_Z14AND_TouchEventiiii"));
+    Log("0 hooks installed");
 }
