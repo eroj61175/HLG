@@ -1,4 +1,4 @@
-// HLG Handling Adjuster Beta 2.1.1 - GTA SA 2.10 arm64 (AML, in-game menu)
+// HLG Handling Adjuster Beta 2.1.2 - GTA SA 2.10 arm64 (AML, in-game menu)
 #include <cfloat>
 #include <cmath>
 #include <mod/amlmod.h>
@@ -19,7 +19,7 @@
 #include <string>
 #include <map>
 
-MYMOD(net.hlg.handling, HLG Beta, 2.1.1, HLG)
+MYMOD(net.hlg.handling, HLG Beta, 2.1.2, HLG)
 
 // mode: 0 game default, 1 no smoke, 2 single, 3 double. x/y/z are offsets in cm.
 struct Edit { int mode = 0, x = 0, y = 0, z = 0; };
@@ -33,6 +33,8 @@ static float iconX = 0.05f, iconY = 0.4f;      // fractions of the screen
 static bool menuOpen = false;
 static int dragTrack = -1; static float downX, downY; static bool moved;
 static std::string uiPath, logPath;
+// The game takes a POINTER here; passing the colour by value crashed 2.1
+static void (*FontColor)(const CRGBA*) = nullptr;
 
 // Crash trail: each step is written once; the last line is where it stopped
 static void Log(const char* step)
@@ -78,7 +80,7 @@ static void Text(float x, float y, const char* s, CRGBA c = CRGBA(255, 255, 255,
 {
     CFont::SetBackground(0, 0); CFont::SetProportional(1); CFont::SetFontStyle(1);
     CFont::SetOrientation(1); CFont::SetWrapx(SW); CFont::SetEdge(1);
-    CFont::SetScale(SH / 900.0f, SH / 450.0f); CFont::SetColor(c);
+    CFont::SetScale(SH / 900.0f, SH / 450.0f); FontColor(&c);
     CFont::PrintString(x, y, s);
 }
 // Menu layout, shared by drawing and touch. Sizes are in U (1/100 of screen height).
@@ -164,7 +166,7 @@ DECL_HOOKv(DrawHud)
 
     char buf[64];
     Box(MX(), MY(), 60 * U, 60 * U, CRGBA(10, 10, 10, 200));
-    snprintf(buf, sizeof(buf), "HLG Beta 2.1.1  car %d  smoke %d", curModel, smokeCalls);
+    snprintf(buf, sizeof(buf), "HLG Beta 2.1.2  car %d  smoke %d", curModel, smokeCalls);
     Text(MX() + 2 * U, MY() + 2 * U, buf);
     Text(MX() + 54 * U, MY() + 2 * U, "X");
     if(!has) { Text(MX() + 2 * U, RowY(0), "No exhaust on this vehicle"); return; }
@@ -289,7 +291,7 @@ ON_MOD_LOAD()
     filePath = dir + "/data.ini";
     logPath = dir + "/crash.log";
     remove(logPath.c_str());
-    Log("0 HLG 2.1.1 loaded");
+    Log("0 HLG 2.1.2 loaded");
     uiPath = dir + "/ui.ini";
     Load();
     if(FILE* f = fopen(uiPath.c_str(), "r")) { if(fscanf(f, "%f %f", &iconX, &iconY) != 2) { iconX = 0.05f; iconY = 0.4f; } fclose(f); }
@@ -305,6 +307,8 @@ ON_MOD_LOAD()
     for(const char* n : need)
         if(!aml->GetSym(game, n)) { Log("missing:"); Log(n); ok = false; }
     if(!ok) return;
+    *(void**)&FontColor = (void*)aml->GetSym(game, "_ZN5CFont8SetColorE5CRGBA");
+    if(!FontColor) { Log("missing: SetColor"); return; }
     HOOK(DrawHud, aml->GetSym(game, "_ZN4CHud13DrawAfterFadeEv"));
     HOOK(Touch, aml->GetSym(game, "_Z14AND_TouchEventiiii"));
     Log("0 hooks installed");
