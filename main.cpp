@@ -1,4 +1,4 @@
-// HLG Handling Adjuster Beta 2.2 - GTA SA 2.10 arm64 (AML, in-game menu)
+// HLG Handling Adjuster Beta Pre-Final - GTA SA 2.10 arm64 (AML, in-game menu)
 #include <cfloat>
 #include <cmath>
 #include <mod/amlmod.h>
@@ -14,18 +14,26 @@
 #include <aml-psdk/game_sa/engine/Hud.h>
 #include <aml-psdk/game_sa/engine/OS.h>
 #include <aml-psdk/game_sa/engine/RsGlobal.h>
+#include "SAUtils/isautils.h"
 #include <sys/stat.h>
 #include <cstdio>
 #include <string>
 #include <map>
 
-MYMOD(net.hlg.handling, HLG Beta, 2.2, HLG)
+MYMOD(net.hlg.handling, HLG, 3.0, eroj61175)
 
 // mode: 0 game default, 1 no smoke, 2 single, 3 double
 struct PipeEdit { int x = 0, y = 0, z = 0, tilt = 0, turn = 0; };  // cm and degrees
 struct Edit { int mode = 0; PipeEdit p[2]; };
 static std::map<int, Edit> edits;   // only edited cars are stored
 static int selected = 0;
+// Edits for one spawned vehicle only; gone when that vehicle despawns
+struct Car { unsigned created; int model; Edit e; };
+static std::map<CVehicle*, Car> cars;
+static bool allModel = false, visible = true;
+static ISAUtils* sautils = nullptr;
+static int idMenu = -1;
+static const char* showNames[] = { "Hidden", "Shown" };
 static std::string filePath;
 static int curModel = -1, smokeCalls = 0;
 static const int DUMMY_EXH2 = 11;   // NRG-500 second pipe
@@ -84,15 +92,41 @@ static void Save()
     fclose(f);
     rename(tmp.c_str(), filePath.c_str());
 }
-static Edit Get(int model) { auto it = edits.find(model); return it == edits.end() ? Edit() : it->second; }
-static void Put(int model, const Edit& e)
+static bool Own(CVehicle* veh)
 {
+    auto it = cars.find(veh);
+    return it != cars.end() && it->second.created == veh->m_nCreationTime && it->second.model == veh->m_nModelIndex;
+}
+static bool Edited(CVehicle* veh) { return Own(veh) || edits.count(veh->m_nModelIndex); }
+static Edit Get(CVehicle* veh)
+{
+    if(Own(veh)) return cars[veh].e;
+    auto it = edits.find(veh->m_nModelIndex);
+    return it == edits.end() ? Edit() : it->second;
+}
+static void Put(CVehicle* veh, const Edit& e)
+{
+    int model = veh->m_nModelIndex;
+    if(!allModel) { cars[veh] = { veh->m_nCreationTime, model, e }; return; }
     bool clean = !e.mode;
     for(const PipeEdit& p : e.p) clean = clean && !p.x && !p.y && !p.z && !p.tilt && !p.turn;
     if(clean) edits.erase(model);
     else edits[model] = e;
+    cars.erase(veh);
     Save();
 }
+static void SaveUi()
+{
+    if(FILE* f = fopen(uiPath.c_str(), "w")) { fprintf(f, "%f %f %d", iconX, iconY, visible ? 1 : 0); fclose(f); }
+}
+static void SetVisible(bool on)
+{
+    visible = on;
+    if(!on) { menuOpen = false; dragTrack = -1; }
+    if(sautils && idMenu >= 0) *sautils->GetSettingValuePointer(idMenu) = on;
+    SaveUi();
+}
+static void OnShow(int, int value, void*) { SetVisible(value != 0); }
 static CVehicleModelInfo* Info(int model) { return (CVehicleModelInfo*)CModelInfo::ms_modelInfoPtrs[model]; }
 // Where the game puts pipe i before any edit (522 = NRG-500 has its own second dummy)
 static CVector BasePos(int model, int i)
@@ -193,7 +227,7 @@ DECL_HOOKv(DrawHud)
     SW = (float)RsGlobal.maximumWidth; SH = (float)RsGlobal.maximumHeight; U = SH / 100.0f;
     CVehicle* veh = FindPlayerVehicle(-1, false);
     curModel = veh ? veh->m_nModelIndex : -1;
-    if(!veh) { menuOpen = false; return; }
+    if(!veh || !visible) { menuOpen = false; return; }
 
     Box(iconX * SW, iconY * SH, 10 * U, 10 * U, CRGBA(232, 140, 30, 235));
     Box(iconX * SW + U / 2, iconY * SH + U / 2, 9 * U, 9 * U, CRGBA(22, 24, 30, 235));
@@ -204,13 +238,14 @@ DECL_HOOKv(DrawHud)
     Panel(-0.5f, -0.5f, WW + 1, WH + 1, CRGBA(232, 140, 30, 200));   // border
     Panel(0, 0, WW, WH, CRGBA(20, 22, 28, 235));
     Panel(0, 0, WW, 8, CRGBA(38, 42, 52, 255));                      // title bar
-    snprintf(buf, sizeof(buf), "HLG 2.2  |  vehicle %d", curModel);
+    snprintf(buf, sizeof(buf), "HLG by eroj61175 | %d", curModel);
     Label(2, 2, buf);
+    Button(WW - 20, 0, 11, 8, "Hide");
     Button(WW - 8, 0, 8, 8, " X");
 
     CVector d = Info(curModel)->m_pVehicleStruct->m_avDummyPos[VEHICLE_EXHAUST_POSN];
     if(d.x == 0 && d.y == 0 && d.z == 0) { Label(2, 14, "No exhaust on this vehicle"); return; }
-    Edit e = Get(curModel);
+    Edit e = Get(veh);
     bool dbl = IsDouble(veh, e);
     if(!dbl) selected = 0;
 
@@ -230,7 +265,8 @@ DECL_HOOKv(DrawHud)
         Label(42, rowY[i] + 2, buf);
         Button(55, rowY[i], 9, 8, "  +");
     }
-    Button(2, 77, 62, 6, "                  Reset this exhaust");
+    Button(2, 77, 30.5f, 6, "Reset exhaust");
+    Button(33.5f, 77, 30.5f, 6, allModel ? "Edit: ALL same" : "Edit: THIS one", allModel);
 
     CMatrix* m = Frame(veh);
     if(!m || e.mode == 1) return;
@@ -247,9 +283,11 @@ static void Tap(float px, float py)
 {
     float x = (px - MX()) / U, y = (py - MY()) / U;
     if(x > WW - 8 && y < 8) { menuOpen = false; return; }
+    if(x > WW - 20 && x < WW - 9 && y < 8) { SetVisible(false); return; }
     CVehicle* veh = FindPlayerVehicle(-1, false);
     if(!veh || curModel < 0) return;
-    Edit e = Get(curModel);
+    if(y >= 77 && y < 83 && x > 33) { allModel = !allModel; return; }
+    Edit e = Get(veh);
     if(y >= 10 && y < 18) { int i = (int)((x - 2) / 15.6f); if(i < 0 || i > 3) return; e.mode = i; }
     else if(y >= 20 && y < 28) { selected = (x > 33 && IsDouble(veh, e)) ? 1 : 0; return; }
     else if(y >= 77 && y < 83) e.p[selected] = PipeEdit();
@@ -265,13 +303,13 @@ static void Tap(float px, float py)
         if(*v[row] > lim) *v[row] = lim;
         if(*v[row] < -lim) *v[row] = -lim;
     }
-    Put(curModel, e);
+    Put(veh, e);
 }
 static int menuTrack = -1;
 DECL_HOOKv(Touch, int action, int track, int x, int y)   // 1 up, 2 down, 3 move
 {
     STEP("T touch hook");
-    if(action == 2 && curModel >= 0)
+    if(action == 2 && curModel >= 0 && visible)
     {
         if(x >= iconX * SW && x <= iconX * SW + 10 * U && y >= iconY * SH && y <= iconY * SH + 10 * U)
         {
@@ -290,7 +328,7 @@ DECL_HOOKv(Touch, int action, int track, int x, int y)   // 1 up, 2 down, 3 move
         {
             dragTrack = -1;
             if(!moved) menuOpen = !menuOpen;
-            else if(FILE* f = fopen(uiPath.c_str(), "w")) { fprintf(f, "%f %f", iconX, iconY); fclose(f); }
+            else SaveUi();
         }
         return;
     }
@@ -320,9 +358,8 @@ DECL_HOOKv(AddParticle, void* self, RwV3d* pos, RwV3d* vel, float a, void* fx, f
 DECL_HOOKv(AddExhaust, CVehicle* veh)
 {
     int model = veh->m_nModelIndex;
-    auto it = edits.find(model);
-    if(it == edits.end()) { AddExhaust(veh); return; }
-    const Edit e = it->second;
+    if(!Edited(veh)) { AddExhaust(veh); return; }
+    const Edit e = Get(veh);
     if(e.mode == 1) return;
 
     CVector& pos = Info(model)->m_pVehicleStruct->m_avDummyPos[VEHICLE_EXHAUST_POSN];
@@ -358,13 +395,22 @@ ON_MOD_LOAD()
 
     std::string dir = std::string(aml->GetAndroidDataPath()) + "/HLG";
     mkdir(dir.c_str(), 0770);
-    filePath = dir + "/data.ini";
+    filePath = dir + "/models.ini";
     logPath = dir + "/crash.log";
     remove(logPath.c_str());
-    Log("0 HLG 2.2 loaded");
+    Log("0 HLG 3.0 loaded");
     uiPath = dir + "/ui.ini";
     Load();
-    if(FILE* f = fopen(uiPath.c_str(), "r")) { if(fscanf(f, "%f %f", &iconX, &iconY) != 2) { iconX = 0.05f; iconY = 0.4f; } fclose(f); }
+    if(FILE* f = fopen(uiPath.c_str(), "r"))
+    {
+        int shown = 1;
+        if(fscanf(f, "%f %f %d", &iconX, &iconY, &shown) < 2) { iconX = 0.05f; iconY = 0.4f; }
+        visible = shown != 0;
+        fclose(f);
+    }
+    sautils = (ISAUtils*)GetInterface("SAUtils");
+    if(sautils) idMenu = sautils->AddClickableItem(SetType_Mods, "HLG menu by eroj61175", visible, 0, 1, showNames, OnShow, (void*)nullptr);
+    else visible = true;   // no SAUtils: never leave the player without the button
 
     void* particle = (void*)aml->GetSym(game, "_ZN10FxSystem_c11AddParticleEP5RwV3dS1_fP11FxPrtMult_cfffh");
     if(particle) HOOK(AddParticle, particle);
